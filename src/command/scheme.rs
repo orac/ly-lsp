@@ -309,19 +309,18 @@ fn arg_kind(predicate: &str) -> ArgKind {
     match predicate {
         "ly:music?" => ArgKind::Music,
         // `key-list-or-music?` and `symbol-list-or-music?` are how `\tweak`'s
-        // relatives (`\shape`, `\parenthesize`, `\hide`, `\omit`, …) and
-        // `\skip` (`duration-or-music?`) accept a music event directly: the
-        // argument they're given is very often the note or chord that
-        // follows. Mapping these to `Music` is the one substitution that
-        // matters most in this table — `Unknown` would consume that note and
-        // never walk into it, which is exactly the silent note loss and
-        // `\relative` octave drift "The risk" section warns about. The price
-        // is a rarer false positive when the argument is genuinely a grob
-        // path instead (`\shape #'(...) NoteHead`) rather than music: the
-        // path reads as an unresolved note name and gets flagged. That's a
-        // spurious diagnostic, not a vanished note, so it's the shape to get
-        // wrong if one has to be.
-        "key-list-or-music?" | "symbol-list-or-music?" | "duration-or-music?" => ArgKind::Music,
+        // relatives (`\shape`, `\parenthesize`, `\hide`, `\omit`, …) accept
+        // either the music they apply to or the grob they name instead:
+        // `\hide c4`, or `\hide Flag`. Reading the music as music is the
+        // substitution that matters most in this table — `Unknown` would
+        // consume that note and never walk into it, which is exactly the
+        // silent note loss and `\relative` octave drift "The risk" section
+        // warns about — and reading the grob as music reports it as an
+        // unknown note name. `MusicOrPath` tells the two apart by whether
+        // the word is a note name, as LilyPond's lexer does.
+        "key-list-or-music?" | "symbol-list-or-music?" => ArgKind::MusicOrPath,
+        // `\skip`'s argument is a duration or music, never a grob.
+        "duration-or-music?" => ArgKind::Music,
         "ly:pitch?" => ArgKind::Pitch,
         "string?" => ArgKind::String,
         "integer?" | "index?" | "positive-integer?" | "non-negative-integer?" => ArgKind::Count,

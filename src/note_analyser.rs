@@ -23,7 +23,7 @@
 //! - A bare duration (`c4 4`) is read as a note repeating the previous pitch only directly after a single-note event (possibly across a bar check); after a chord or `q`, whose several pitches a single note can't repeat, or as the first token of a block, it is skipped. To tell a real bare duration from a command's integer argument (the `2` of `\repeat … 2`), only an integer following a music event is taken — so a bare duration after a command is missed too.
 //! - `\breve`/`\longa` durations (written as words, not numbers) are not recognised, so a following note inherits the previous numeric duration.
 //! - Inside nested `{ }` in `\relative` mode, the reference pitch does not propagate back out of the inner block.
-//! - Post-events (articulations, fingerings, dynamics, slurs, ties and text or markup scripts) are folded into the event's span but only when attached: a neutral dynamic or articulation set off by whitespace, such as `c4 \f`, is read as a following command instead. A markup post-event written with a chained command (`c-\markup \italic foo`) keeps only the `\markup` in the span; the rest is left loose.
+//! - Post-events (articulations, fingerings, dynamics, slurs, ties and text or markup scripts) are folded into the event's span but only when attached: a neutral dynamic or articulation set off by whitespace, such as `c4 \f`, is read as a following command instead. A markup post-event takes its block, string or Scheme argument with it, through any markup commands chained in front of it (`c-\markup \tiny \column { … }`), but stops at a command that takes an argument of its own, whose arity isn't known (`c-\markup \italic foo` keeps only the `\markup \italic`; the `foo` is left loose). A tweaked post-event takes the tweak's property and value with it (`c-\tweak X-offset #2 \mp`), as a chord note does a `\tweak` written in front of it. See [`command::post_event`].
 
 use tree_sitter::{Node, Tree};
 
@@ -614,18 +614,9 @@ impl<'a> Analyser<'a> {
         }
     }
 
-    /// Consumes an `escaped_word` acting as a post-event — a named articulation or dynamic (`\trill`, `\f`), or a markup script (`\markup { … }`) — at `children[*i]`, taking a markup command's block, string or Scheme argument with it. Returns its end byte. A markup written with a chained command (`\markup \italic …`) keeps only the `\markup` itself.
+    /// Consumes an `escaped_word` acting as a post-event — a named articulation or dynamic (`\trill`, `\f`), a markup script (`\markup { … }`), or a tweak of the post-event after it (`-\tweak X-offset #2 \mp`) — at `children[*i]`, with its arguments. Returns its end byte. See [`command::post_event`].
     fn consume_command_post_event(&self, children: &[Node], i: &mut usize) -> usize {
-        let word = children[*i];
-        *i += 1;
-        let mut end = word.end_byte();
-        if matches!(self.text(word), "\\markup" | "\\markuplist")
-            && let Some(&arg) = children.get(*i).filter(|n| is_markup_argument(n.kind()))
-        {
-            end = arg.end_byte();
-            *i += 1;
-        }
-        end
+        command::post_event::named(children, i, self.src)
     }
 
     /// True if `node` is an articulation direction indicator, `-`, `^` or `_`.
@@ -646,6 +637,12 @@ impl<'a> Analyser<'a> {
         let mut k = 0;
         while k < inner.len() {
             let node = inner[k];
+            // A command before a chord note, `<c \tweak color #red e g>`,
+            // takes its arguments with it, so `color` isn't read as a note.
+            if node.kind() == "escaped_word" {
+                command::post_event::named(&inner, &mut k, self.src);
+                continue;
+            }
             if node.kind() != "symbol" {
                 k += 1;
                 continue;
@@ -863,11 +860,6 @@ fn absolute_octave_marks(octave: i32) -> String {
 /// Punctuation that attaches a slur, tie or beam to a note with no introducing direction: `(`/`)`, `~`, `[`/`]` and the phrasing slurs `\(`/`\)`.
 fn is_spanner_punct(text: &str) -> bool {
     matches!(text, "(" | ")" | "~" | "[" | "]" | "\\(" | "\\)")
-}
-
-/// Node kinds that can stand as the argument of a `\markup` post-event: a `{ }` block, a quoted string, or embedded Scheme.
-fn is_markup_argument(kind: &str) -> bool {
-    matches!(kind, "expression_block" | "string" | "embedded_scheme")
 }
 
 /// Collects the byte spans of the outermost `ERROR` nodes in the tree, pruning subtrees that contain no error.
@@ -1464,6 +1456,83 @@ mod tests {
             "c4^\\markup { italic \"x\" }"
         );
         assert_eq!(pitches(&analysis), vec![(0, -1), (1, -1)]);
+    }
+
+    #[test]
+    fn a_chained_markup_scripts_block_is_part_of_the_span() {
+        let src = "{ c4^\\markup\\tiny \\column { ord. legato } d }";
+        let analysis = run(src);
+        assert!(
+            analysis.problems.is_empty(),
+            "markup words flagged: {:?}",
+            analysis.problems
+        );
+        assert_eq!(
+            span_and_value(src, &analysis, 0).0,
+            "c4^\\markup\\tiny \\column { ord. legato }"
+        );
+        assert_eq!(pitches(&analysis), vec![(0, -1), (1, -1)]);
+    }
+
+    #[test]
+    fn a_markup_command_with_an_argument_of_its_own_does_not_take_the_music_after_it() {
+        // How many arguments `\musicglyph` takes isn't known here, so the block after its Scheme argument must stay music.
+        let src = "{ c4^\\markup \\musicglyph #\"scripts.ufermata\" { d e } }";
+        let analysis = run(src);
+        assert_eq!(pitches(&analysis), vec![(0, -1), (1, -1), (2, -1)]);
+    }
+
+    #[test]
+    fn a_tweaked_post_event_takes_the_tweaks_arguments() {
+        for (src, span) in [
+            (
+                "{ c4-\\tweak X-offset #2 \\mp d }",
+                "c4-\\tweak X-offset #2 \\mp",
+            ),
+            (
+                "{ c4^\\tweak Stem.X-offset -2 ^\"x\" d }",
+                "c4^\\tweak Stem.X-offset -2 ^\"x\"",
+            ),
+            (
+                "{ c4\\tweak #'X-offset 2.5 ( d }",
+                "c4\\tweak #'X-offset 2.5 (",
+            ),
+            (
+                "{ c4-\\tweak color #red -\\tweak circled-tip ##t \\> d }",
+                "c4-\\tweak color #red -\\tweak circled-tip ##t \\>",
+            ),
+            (
+                "{ c4-\\tweak extra-offset #'(0 . 1) ^\\markup \\tiny { bend } d }",
+                "c4-\\tweak extra-offset #'(0 . 1) ^\\markup \\tiny { bend }",
+            ),
+        ] {
+            let analysis = run(src);
+            assert!(
+                analysis.problems.is_empty(),
+                "{src}: flagged {:?}",
+                analysis.problems
+            );
+            assert_eq!(span_and_value(src, &analysis, 0).0, span, "{src}");
+            assert_eq!(pitches(&analysis), vec![(0, -1), (1, -1)], "{src}");
+        }
+    }
+
+    #[test]
+    fn a_tweak_inside_a_chord_takes_its_arguments() {
+        let src = "{ <c \\tweak color #red e \\tweak font-size #-2 g>4 }";
+        let analysis = run(src);
+        assert!(
+            analysis.problems.is_empty(),
+            "flagged {:?}",
+            analysis.problems
+        );
+        let EventKind::Chord(notes) = &analysis.events[0].kind else {
+            panic!("expected a chord, got {:?}", analysis.events[0].kind);
+        };
+        assert_eq!(
+            notes.iter().map(|n| n.pitch.note_name).collect::<Vec<_>>(),
+            vec![0, 2, 4]
+        );
     }
 
     #[test]
