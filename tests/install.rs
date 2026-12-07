@@ -43,6 +43,64 @@ fn every_listed_file_exists_in_every_install() {
     }
 }
 
+/// The markup layer learns which files to read from `lily.scm`, so it is only
+/// as staleness-proof as that reading: a version that lists its startup files
+/// some other way must fail here, rather than quietly leave every markup
+/// command to the words file.
+#[test]
+fn every_install_names_its_startup_scheme_files() {
+    for lily in require_installs() {
+        let scm_dir = lily.share_dir().join("scm").join("lily");
+        let files = install::scheme_file_names(&lily.share_dir());
+        assert!(
+            files.iter().any(|file| file == "define-markup-commands"),
+            "LilyPond {}: expected define-markup-commands among the startup files read from lily.scm, got {files:?}",
+            lily.version
+        );
+        for file in &files {
+            assert!(
+                scm_dir.join(format!("{file}.scm")).is_file(),
+                "LilyPond {}: lily.scm loads {file}, but there is no {file}.scm under {}",
+                lily.version,
+                scm_dir.display()
+            );
+        }
+    }
+}
+
+/// Markup commands every score can use, whether or not LilyPond's words file
+/// lists them: 2.26.0's lists `\bold` but none of the others. Checked through a
+/// whole document, because what matters is that writing one is not flagged.
+#[test]
+fn markup_commands_are_not_undefined_references() {
+    for lily in require_installs() {
+        let ws = DocumentGraph::new();
+        ws.load_vocabulary(&lily.share_dir()).unwrap_or_else(|err| {
+            panic!("LilyPond {}: vocabulary didn't load: {err}", lily.version)
+        });
+        let uri = Url::parse("untitled:score.ly").unwrap();
+        let src = r"\markup {
+  \bold \woodwind-diagram #'flute #'()
+  \conditional-trill-markup #'flute #'()
+  \compound-meter #'(3 4)
+  \customTabClef #6 #4
+}
+";
+        ws.open(uri.clone(), src.to_string());
+        let undefined: Vec<String> = ws
+            .diagnostics(&uri)
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .filter(|message| message.starts_with("undefined reference"))
+            .collect();
+        assert!(
+            undefined.is_empty(),
+            "LilyPond {}: markup commands flagged: {undefined:?}",
+            lily.version
+        );
+    }
+}
+
 /// A named handful the install layer must define, each with the arity real
 /// LilyPond gives it. All five are LilyPond's own zero-argument shorthands —
 /// postfix articulations, a dynamic mark, a property setter, a line-break
