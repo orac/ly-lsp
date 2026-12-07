@@ -192,6 +192,16 @@ One detail the merge must get right:
 
 - **Install bindings drop their spans.** The `Definition` decorator carries a span with no file attached, which is fine for a layer that belongs to one document and wrong for one spanning fifteen files: go-to-definition would offer a range in whatever file the cursor is in. So `install.rs` builds its map directly — `binding.command` where there is one, `Variable` where there isn't — and `Command::definition()` stays `None`. Navigating from `\appoggiatura` into `music-functions-init.ly` is a natural follow-on, and needs a definition that carries a file as well as a span.
 
+### Markup command names
+
+Markup commands are defined in Scheme, not in the `.ly` files above, so the words file used to be the only thing that knew them — and it is generated, and its generator misses some. LilyPond 2.26.0's lists no `\woodwind-diagram`, `\conditional-trill-markup`, `\compound-meter` or `\customTabClef`, though any score can use them, so each was flagged as an undefined reference.
+
+[`install::load_markup_commands`](../src/install.rs) reads their names from the Scheme files instead. Which files is LilyPond's own answer: the `init-scheme-files-…` lists in `scm/lily/lily.scm` that its startup loads into the `(lily)` module, so the names are exactly those a score can use without a `#(use-modules …)`, and a version that adds a file is covered without a change here. In each file, every `(define-markup-command (name …` and `(define-markup-list-command (name …` in code counts, nested or not (`\line` is defined inside an `eval-when`); the ones in comments and docstrings, where LilyPond documents the macros with examples such as `mycommand`, don't. A test checks that every installation still lists its startup files where this looks for them, since a change there would quietly empty the layer.
+
+They go in a layer of their own, between the words layer and the install layer, rather than into the install layer, because markup commands share names with commands of other kinds: `\footnote` is a music function in `music-functions-init.ly` too, and `\override` and `\score` are reserved words. One namespace holds one meaning per name, and a bare markup command name says the least, so it sits below everything that says more — and keeps the install layer meaning what `the_hand_written_layers_split_on_what_the_install_defines` checks it means, what LilyPond's `.ly` files define.
+
+Names only, as in the words layer: what each takes is [later](#later).
+
 ### When it happens
 
 Synchronously, when the words file is loaded at `initialize`. An earlier sketch called for asynchronous indexing and an on-disk cache keyed on an install fingerprint; that is complexity to buy only once measurement asks for it, and measurement doesn't. If it ever does — a much larger install, a slower machine — the answers in order are: read fewer files; move it to a background task that swaps the layer in when ready (the fingerprint machinery already re-analyses documents when a layer changes, so nothing else has to know); and only then a disk cache.
@@ -201,7 +211,7 @@ Measured (via `examples/install_timing.rs`, release build): LilyPond 2.24.3 on W
 
 ## Later
 
-- **Markup commands**, the ~173 `define-markup-command`s in `scm/lily/define-markup-commands.scm` plus a few smaller files. Worth having — they are what a user is typing when they are inside `\markup` — but they need a reading path this design doesn't have: a `.scm` file is a sequence of top-level Scheme forms with no LilyPond around them, so the LilyPond grammar can't be pointed at one as it stands. Wrapping the file in `#(begin … )` and teaching `scheme.rs` to descend through a `begin` is the cheap route. The definition form's own shape is friendly: `(define-markup-command (bold layout props arg) (markup?) …)` puts the name first in the argument list, and the right-alignment rule already in place drops `layout` and `props` for free.
+- **Markup command signatures.** Their names are known (see [Markup command names](#markup-command-names)), but not what arguments they take, which needs a reading path this design doesn't have: a `.scm` file is a sequence of top-level Scheme forms with no LilyPond around them, so the LilyPond grammar can't be pointed at one as it stands. Wrapping the file in `#(begin … )` and teaching `scheme.rs` to descend through a `begin` is the cheap route. The definition form's own shape is friendly: `(define-markup-command (bold layout props arg) (markup?) …)` puts the name first in the argument list, and the right-alignment rule already in place drops `layout` and `props` for free.
 - **Go-to-definition into the install**, which needs a definition that carries a file as well as a span. Blocks context types the same way it blocks commands: an install-layer `ContextType` carries a `name_span` but no file either, so `\new Staff` can't navigate into `engraver-init.ly` any more than `\appoggiatura` can navigate into `music-functions-init.ly`. See [`contexts.md`](contexts.md).
 - **Hover rendering a variable's value**, which is what `command_assist::hover` currently declines to do.
 - **Documentation from the published manual**, to put a section of the Notation Reference behind a command that has no docstring, or a fuller answer behind one that has. It can't come from the install, which ships no documentation at all, so it needs a fetch-and-cache of its own: [`manual-hover.md`](manual-hover.md).
@@ -212,7 +222,7 @@ Measured (via `examples/install_timing.rs`, release build): LilyPond 2.24.3 on W
 
 | Group | Count | Why it's missing |
 |---|---|---|
-| `define-markup-command`s in `scm/` | ~162 | The deferred item above — `\bold`, `\hspace`, `\wordwrap`, `\with-color`, `\fret-diagram-terse` |
+| `define-markup-command`s in `scm/` | ~162 | `\bold`, `\hspace`, `\wordwrap`, `\with-color`, `\fret-diagram-terse`: read since, but as names in a layer of their own rather than into this one — see [Markup command names](#markup-command-names) |
 | Context and grob property names | 153 | `barNumberFormatter`, `clefGlyph`, `stringTunings`: arguments to `\set` and `\override`, not commands at all. The words file can't tell the two apart, and lists them with the same doubled backslash; we never wanted them |
 | Definitions in `ly/` files outside the fixed list | 20 | `gregorian.ly`'s ancient notation (`virga`, `flexa`, `divisioMaior`) and its like: files a user `\include`s explicitly, at which point the *workspace* layer reads them. They belong to that layer |
 | Reserved words | ~40 | `\repeat`, `\header`, `\book`, `\markup`, `\tempo`, `\unset`, `\version` — the hand-written keyword layer. `\new`, `\context`, `\change` and `\lyricsto` now have `builtin` entries; most of the rest never will |

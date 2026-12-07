@@ -4,7 +4,8 @@
 //! ([`RESERVED`](crate::command::RESERVED)), our curated signatures for its
 //! ordinary music functions ([`CURATED`](crate::command::CURATED)), the
 //! definitions read out of one file, the active LilyPond install
-//! ([`crate::install`]), and the bare names its `lilypond-words` file lists. A
+//! ([`crate::install`]), the names of the markup commands its Scheme defines,
+//! and the bare names its `lilypond-words` file lists. A
 //! [`Scope`] is a stack of those layers, and answers not just "is `\foo`
 //! known?" but "what does it do?".
 //!
@@ -18,6 +19,7 @@
 //! | the document, then its includes, nearest first | a file that defines `\foo` means its own `\foo` |
 //! | [`CURATED`](crate::command::CURATED) | our wording beats what the reader recovers from the install — but these are ordinary functions, and a file may shadow them |
 //! | the install | what LilyPond itself defines |
+//! | the install's markup commands | names with nothing behind them, which the words list ought to have but sometimes lacks |
 //! | the words list | names with nothing behind them |
 //!
 //! A [`Scope`] is a persistent list: cloning shares every layer, and
@@ -569,8 +571,9 @@ impl std::fmt::Debug for Scope {
 }
 
 /// The layers every document in a workspace shares, loaded once: the names
-/// LilyPond's `lilypond-words` file lists at the bottom, the definitions read
-/// out of the same installation over them, and our curated signatures on top.
+/// LilyPond's `lilypond-words` file lists at the bottom, the markup commands
+/// its Scheme defines over them, the definitions read out of its `.ly` files
+/// over those, and our curated signatures on top.
 ///
 /// `share_dir` is LilyPond's version-specific share directory — the one
 /// whose children include `vim/syntax/lilypond-words` and `ly/` — as passed
@@ -588,6 +591,7 @@ pub fn workspace_base(share_dir: &Path) -> std::io::Result<Scope> {
     let text = std::fs::read_to_string(words_path)?;
     let base = Scope::EMPTY
         .extended_with(Arc::new(words_layer(&text)))
+        .extended_with(Arc::new(crate::install::load_markup_commands(share_dir)))
         .extended_with(Arc::new(crate::install::load(share_dir)));
     Ok(base.extended_with(Arc::clone(&command::CURATED)))
 }
