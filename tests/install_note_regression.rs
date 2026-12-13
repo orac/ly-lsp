@@ -14,7 +14,7 @@ mod common;
 
 use common::require_installs;
 use ly_lsp::note_analyser::analyse;
-use ly_lsp::notes::{EventKind, NoteAnalysis};
+use ly_lsp::notes::{EventKind, NoteAnalysis, Problem};
 use ly_lsp::vocabulary;
 
 fn tree(src: &str) -> tree_sitter::Tree {
@@ -73,6 +73,31 @@ fn assert_same_events(with: &str, without: &str) {
             durations(&with_analysis),
             durations(&without_analysis),
             "LilyPond {}: durations differ between {with:?} and {without:?}",
+            lily.version,
+        );
+    }
+}
+
+/// Checks that nothing in `src` is reported as an unknown note name, against
+/// every installation found.
+fn assert_no_bad_note_names(src: &str) {
+    for lily in require_installs() {
+        let base = vocabulary::workspace_base(&lily.share_dir()).unwrap_or_else(|err| {
+            panic!("LilyPond {}: words file didn't load: {err}", lily.version)
+        });
+        let scope = base.for_document(&[]);
+        let analysis = analyse(&tree(src), src, &scope);
+        let flagged: Vec<&str> = analysis
+            .problems
+            .iter()
+            .filter_map(|problem| match problem {
+                Problem::NotANote(span) => Some(&src[span.start..span.end]),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            flagged.is_empty(),
+            "LilyPond {}: {flagged:?} in {src:?} reported as note names",
             lily.version,
         );
     }
@@ -141,11 +166,58 @@ fn parenthesize_still_walks_its_argument() {
 /// `shape = (offsets item) (list? key-list-or-music?)`. `offsets` is always a
 /// Scheme list literal (`#'(...)`, one `embedded_scheme` node), so the
 /// unmapped, required `list?` never has an optional-consumes-the-music
-/// problem; `item`, mapped to `Music`, still needs to be walked rather than
+/// problem; `item`, when it is a note, still needs to be walked rather than
 /// merely spanned.
 #[test]
 fn shape_still_walks_its_item() {
     assert_same_events("{ \\shape #'((0 . 0) (0.5 . 0)) c4 d4 }", "{ c4 d4 }");
+}
+
+/// `\hide`, `\omit`, `\shape` and the rest take the music they apply to or
+/// the grob they name instead (`key-list-or-music?`). A grob is not a note:
+/// it must neither be reported as a bad note name nor change what the music
+/// after it reads as.
+#[test]
+fn a_grob_named_instead_of_music_is_not_a_note() {
+    for (with, without) in [
+        ("{ \\hide Flag c4 d4 }", "{ c4 d4 }"),
+        ("{ \\omit Staff.TimeSignature c4 d4 }", "{ c4 d4 }"),
+        (
+            "{ \\shape #'((0 . 0) (0 . 1) (0 . 1) (0 . 0)) Slur c4( d4) }",
+            "{ c4( d4) }",
+        ),
+        ("{ \\parenthesize NoteHead c4 d4 }", "{ c4 d4 }"),
+        (
+            "\\relative c' { \\once \\hide Stem g4 c4 }",
+            "\\relative c' { g4 c4 }",
+        ),
+    ] {
+        assert_no_bad_note_names(with);
+        assert_same_events(with, without);
+    }
+}
+
+/// The same commands given a note still read it as one, rests and skips
+/// included, rather than taking it for a grob.
+#[test]
+fn a_note_given_to_a_grob_or_music_command_is_still_a_note() {
+    for (with, without) in [
+        ("{ \\hide c4 d4 }", "{ c4 d4 }"),
+        ("{ \\omit r4 d4 }", "{ r4 d4 }"),
+        ("\\relative c' { \\hide g4 c4 }", "\\relative c' { g4 c4 }"),
+    ] {
+        assert_same_events(with, without);
+    }
+}
+
+/// A braceless note given to a command keeps its post-events, and a tweaked
+/// one's arguments are set off by spaces: `X-offset` is the tweak's, not a
+/// note after `\repeat`'s.
+#[test]
+fn a_braceless_note_argument_takes_its_tweaked_post_event_with_it() {
+    let with = "{ \\repeat percent 2 c2-\\tweak X-offset #1 \\p d2 }";
+    assert_no_bad_note_names(with);
+    assert_same_events(with, "{ \\repeat percent 2 c2 d2 }");
 }
 
 /// `footnote = (mark offset footnote item) ((markup?) number-pair? markup? symbol-list-or-music?)`.

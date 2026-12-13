@@ -48,6 +48,7 @@ mod fixed;
 mod language;
 mod lyricsto;
 mod new_context;
+pub(crate) mod post_event;
 mod relative;
 mod repeat;
 pub mod scheme;
@@ -303,6 +304,18 @@ pub enum ArgKind {
     /// A context-property path: symbols joined by `.` — `\set
     /// Staff.instrumentName`.
     PropertyPath,
+    /// The music a command applies to, or the grob it names instead: the last
+    /// argument of `\tweak`'s relatives, `\hide`, `\omit`, `\shape`,
+    /// `\parenthesize` and the rest, whose predicate is `key-list-or-music?`
+    /// or `symbol-list-or-music?`. `\hide c4` hides a note; `\hide Flag` hides
+    /// every flag from here on.
+    ///
+    /// Told apart the way LilyPond's own lexer tells them apart: a word that
+    /// is a note name in the active language, or a rest, skip or `q`, is
+    /// music, read as [`Music`](Self::Music) is; any other word, or a dotted
+    /// path such as `Staff.TimeSignature`, names a grob, read as a
+    /// [`PropertyPath`](Self::PropertyPath).
+    MusicOrPath,
     /// A predicate we have no source-shape rule for, named so hover and
     /// signature help can still show it. Consumes exactly one node, which is
     /// right often enough to beat refusing the whole signature.
@@ -1200,7 +1213,7 @@ fn consume_arg(
             },
             i + 1,
         )),
-        ArgKind::Music => consume_single_music(children, i),
+        ArgKind::Music => consume_single_music(children, i, src),
         ArgKind::Pitch => consume_pitch(children, i, src, language),
         ArgKind::Word if node.kind() == "escaped_word" => {
             let span = node_span(node);
@@ -1219,6 +1232,10 @@ fn consume_arg(
         )),
         ArgKind::ContextName => consume_context_name(children, i, src),
         ArgKind::PropertyPath => consume_property_path(children, i, src),
+        ArgKind::MusicOrPath if names_a_grob(node, src, language) => {
+            consume_property_path(children, i, src)
+        }
+        ArgKind::MusicOrPath => consume_arg(&ArgKind::Music, children, i, src, language),
         ArgKind::Group(sub_params) => consume_group(sub_params, children, i, src, language),
         // `Unknown` must never claim a node `ArgKind::Music` or
         // `ArgKind::Fraction` would also claim. It has no shape check of its
@@ -1303,18 +1320,26 @@ fn looks_like_a_typed_shape(kind: &str) -> bool {
 /// surrounding braces, as in `\repeat percent 4 c2`. The grammar leaves a note's
 /// tokens as a flat run of byte-adjacent siblings (`c`, `2`, `.`, `->`, …) with
 /// the next event whitespace-separated, so we take the leading `symbol`/`chord`
-/// and every sibling butting directly against it. `None` if the next node is
-/// neither a note symbol nor a chord (a block is handled before this).
-fn consume_single_music(children: &[Node], start: usize) -> Option<(Arg, usize)> {
+/// and every sibling butting directly against it, along with the arguments of
+/// any named post-event among them (see [`post_event`]). `None` if the next
+/// node is neither a note symbol nor a chord (a block is handled before this).
+fn consume_single_music(children: &[Node], start: usize, src: &str) -> Option<(Arg, usize)> {
     let first = *children.get(start)?;
     if first.kind() != "symbol" && first.kind() != "chord" {
         return None;
     }
     let mut end = first.end_byte();
     let mut i = start + 1;
-    while let Some(node) = children.get(i).filter(|n| n.start_byte() == end) {
-        end = node.end_byte();
-        i += 1;
+    while let Some(&node) = children.get(i).filter(|n| n.start_byte() == end) {
+        // A named post-event's arguments are set off by spaces
+        // (`c2-\tweak X-offset #1 \p`), but are as much the note's as the
+        // post-event itself.
+        if node.kind() == "escaped_word" {
+            end = post_event::named(children, &mut i, src);
+        } else {
+            end = node.end_byte();
+            i += 1;
+        }
     }
     Some((
         Arg::Music {
@@ -1516,6 +1541,27 @@ fn consume_property_path(children: &[Node], start: usize, src: &str) -> Option<(
         },
         start + 1,
     ))
+}
+
+/// Whether `node`, where an [`ArgKind::MusicOrPath`] is expected, names a grob
+/// rather than starting music: a dotted path, or a word that is no note name,
+/// rest, skip or `q`.
+///
+/// With no note names to go by (no installation read), every word is taken
+/// for music, as it was before grobs were told apart: a note mistaken for a
+/// grob would vanish from the analysis, where a grob mistaken for a note is
+/// only reported, and with no note names nothing is reported anyway.
+fn names_a_grob(node: Node, src: &str, language: &Language) -> bool {
+    match node.kind() {
+        "property_expression" => true,
+        "symbol" => {
+            let word = &src[node.start_byte()..node.end_byte()];
+            !language.is_empty()
+                && language.note(word).is_none()
+                && !matches!(word, "r" | "R" | "s" | "q")
+        }
+        _ => false,
+    }
 }
 
 fn number(node: Node, src: &str) -> u32 {
@@ -2010,6 +2056,10 @@ fn arg_matches_kind(arg: &Arg, kind: &ArgKind) -> bool {
             | (Arg::Word { .. }, ArgKind::Word)
             | (Arg::String { .. }, ArgKind::String)
             | (Arg::PropertyPath { .. }, ArgKind::PropertyPath)
+            | (
+                Arg::Music { .. } | Arg::PropertyPath { .. },
+                ArgKind::MusicOrPath
+            )
             | (Arg::Unknown { .. }, ArgKind::Unknown(_))
             | (Arg::Literal { .. }, ArgKind::Literal(_))
             | (Arg::Group { .. }, ArgKind::Group(_))
